@@ -429,11 +429,13 @@ pub fn lift_image_with_host_lib(img: &Image, mode: host_lib::HostLibMode) -> Res
     let is_func = |va: u64| starts.contains(&va);
     let saved = SavedReads::new(img);
     let reads = |va: u64| saved.get(va);
+    let readonly = |rva: u32| img.is_readonly(rva);
     let mut unit = host_lib::lift_unit(
         &lift::Ctx {
             image_base: base,
             is_func: &is_func,
             saved_reads: abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
+            is_readonly: Some(&readonly),
         },
         &fins,
         &hl_matches,
@@ -518,10 +520,12 @@ pub fn lift_image_split_with_host_lib(
     let is_func = |va: u64| starts.contains(&va);
     let saved = SavedReads::new(img);
     let reads = |va: u64| saved.get(va);
+    let readonly = |rva: u32| img.is_readonly(rva);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
         saved_reads: abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
+        is_readonly: Some(&readonly),
     };
     let hl_matches = if host_lib_mode == host_lib::HostLibMode::Off {
         HashMap::new()
@@ -643,10 +647,12 @@ pub fn coverage(img: &Image) -> Result<Coverage> {
     let base = img.info.image_base;
     let starts: HashSet<u64> = funcs.iter().map(|(f, _)| base + f.begin as u64).collect();
     let is_func = |va: u64| starts.contains(&va);
+    let readonly = |rva: u32| img.is_readonly(rva);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
         saved_reads: None,
+        is_readonly: Some(&readonly),
     };
     let threads = worker_count();
     let chunk = funcs.len().div_ceil(threads).max(1);
@@ -865,7 +871,7 @@ pub fn check_image(img: &Image, extra: &[u32]) -> Result<CheckReport> {
     for &t in extra.iter().filter(|&&t| !is_func(base + t as u64)) {
         r.hard.push((t, "runtime seed with no function or entry".into()));
     }
-    let ctx = lift::Ctx { image_base: base, is_func: &is_func, saved_reads: None };
+    let ctx = lift::Ctx { image_base: base, is_func: &is_func, saved_reads: None, is_readonly: None };
     let mut extents: Vec<(u32, u32)> = groups.iter().flat_map(|(f, p)| std::iter::once((f.begin, f.end)).chain(p.iter().map(|p| (p.begin, p.end)))).collect();
     extents.sort_unstable();
     for w in extents.windows(2) {

@@ -52,8 +52,8 @@ static X128 cancel_f(X128 a, X128 b) { X128 c; for (int k = 0; k < 4; k++) { c.f
 static X128 cancel_d(X128 a, X128 b) { X128 c; for (int k = 0; k < 2; k++) { c.g[k] = -(a.g[k] * b.g[k]); if (next32() & 1) c.q[k] ^= next32() & 3; } return c; }
 
 static long fails;
-static long counts[32];
-static const char *names[32];
+static long counts[64];
+static const char *names[64];
 static void check(int id, const char *name, X128 fast, X128 slow, const X128 *in, int nin, int arg) {
   counts[id]++; names[id] = name;
   if (fast.q[0] == slow.q[0] && fast.q[1] == slow.q[1]) return;
@@ -87,6 +87,12 @@ __attribute__((noinline)) static void float_round(long iters) {
     for (int p = 0; p < 32; p++) check(7, "vcmpps", h_vcmpps(a, b, p), h_vcmpps_scalar(a, b, p), in, 2, p);
     for (int i = 0; i < 8; i++) check(8, "vcvtps2ph", h_vcvtps2ph(a, i), h_vcvtps2ph_scalar(a, i), in, 1, i);
     check(9, "vblendvps", h_vblendvps(a, b, c), h_vblendvps_scalar(a, b, c), in, 3, 0);
+    check(10, "vminps", h_vminps(a, b), h_vminps_scalar(a, b), in, 2, 0);
+    check(11, "vmaxps", h_vmaxps(a, b), h_vmaxps_scalar(a, b), in, 2, 0);
+    check(12, "vsqrtps", h_vsqrtps(a), h_vsqrtps_scalar(a), in, 1, 0);
+    for (int i = 0; i < 8; i++) check(13, "vroundps", h_vroundps(a, i), h_vroundps_scalar(a, i), in, 1, i);
+    check(18, "vdpps", h_vdpps(a, b, (int)(it & 0xff)), h_vdpps_scalar(a, b, (int)(it & 0xff)), in, 2, (int)(it & 0xff));
+    check(19, "vcvtph2ps", h_vcvtph2ps(a, (int)(it & 1) * 4), h_vcvtph2ps_scalar(a, (int)(it & 1) * 4), in, 1, (int)(it & 1) * 4);
     X128 ad = vec_d(), bd = vec_d(), cd = (it & 3) == 3 ? cancel_d(ad, bd) : vec_d();
     X128 ind[4] = { ad, bd, cd, d };
     for (int m = 0; m < 4; m++) {
@@ -94,11 +100,25 @@ __attribute__((noinline)) static void float_round(long iters) {
       check(14, "fma_pd", h_fma_pd(ad, bd, cd, ng, sc), h_fma_pd_scalar(ad, bd, cd, ng, sc), ind, 3, m);
       check(15, "fma_sd", h_fma_sd(d, ad, bd, cd, ng, sc), h_fma_sd_scalar(d, ad, bd, cd, ng, sc), ind, 4, m);
     }
+    check(20, "vaddpd", h_vaddpd(ad, bd), h_vaddpd_scalar(ad, bd), ind, 2, 0);
+    check(21, "vsubpd", h_vsubpd(ad, bd), h_vsubpd_scalar(ad, bd), ind, 2, 0);
+    check(22, "vmulpd", h_vmulpd(ad, bd), h_vmulpd_scalar(ad, bd), ind, 2, 0);
+    check(23, "vdivpd", h_vdivpd(ad, bd), h_vdivpd_scalar(ad, bd), ind, 2, 0);
+    check(24, "vminpd", h_vminpd(ad, bd), h_vminpd_scalar(ad, bd), ind, 2, 0);
+    check(25, "vmaxpd", h_vmaxpd(ad, bd), h_vmaxpd_scalar(ad, bd), ind, 2, 0);
+    check(26, "vsqrtpd", h_vsqrtpd(ad), h_vsqrtpd_scalar(ad), ind, 1, 0);
+    for (int p = 0; p < 32; p++) check(27, "vcmppd", h_vcmppd(ad, bd, p), h_vcmppd_scalar(ad, bd, p), ind, 2, p);
+    for (int i = 0; i < 8; i++) check(28, "vroundpd", h_vroundpd(ad, i), h_vroundpd_scalar(ad, i), ind, 1, i);
   }
 }
 
 int main(int argc, char **argv) {
   long iters = argc > 1 ? atol(argv[1]) : 200000;
+  u64 base = get_fpcr();
+#ifdef RT_FPCR_AH
+  if (!(get_fpcr_in(2ull, base) & 2ull)) { printf("SKIP: no FEAT_AFP\nPASS: 0 mismatches\n"); return 0; }
+  set_fpcr((base & ~(0xfull << 22 | 3ull)) | 2ull);
+#endif
   /* Every edge triple for the FMA forms. */
   for (unsigned i = 0; i < NEF; i++) for (unsigned j = 0; j < NEF; j++) for (unsigned k = 0; k < NEF; k++) {
     X128 a, b, c; for (int l = 0; l < 4; l++) { a.d[l] = edge_f[i]; b.d[l] = edge_f[j]; c.d[l] = edge_f[(k + l) % NEF]; }
@@ -124,13 +144,38 @@ int main(int argc, char **argv) {
     X128 inp[2] = { p, q };
     check(17, "vpackssdw", h_vpackssdw(p, q), h_vpackssdw_scalar(p, q), inp, 2, 0);
     check(9, "vblendvps", h_vblendvps(a, c, b), h_vblendvps_scalar(a, c, b), in, 2, 0);
+    check(29, "vcvtdq2ps", h_vcvtdq2ps(p), h_vcvtdq2ps_scalar(p), inp, 1, 0);
+    check(30, "vpaddb", h_vpaddb(p, q), h_vpaddb_scalar(p, q), inp, 2, 0);
+    check(31, "vpaddw", h_vpaddw(p, q), h_vpaddw_scalar(p, q), inp, 2, 0);
+    check(32, "vpaddd", h_vpaddd(p, q), h_vpaddd_scalar(p, q), inp, 2, 0);
+    check(33, "vpaddq", h_vpaddq(p, q), h_vpaddq_scalar(p, q), inp, 2, 0);
+    check(34, "vpsubb", h_vpsubb(p, q), h_vpsubb_scalar(p, q), inp, 2, 0);
+    check(35, "vpsubw", h_vpsubw(p, q), h_vpsubw_scalar(p, q), inp, 2, 0);
+    check(36, "vpsubd", h_vpsubd(p, q), h_vpsubd_scalar(p, q), inp, 2, 0);
+    check(37, "vpsubq", h_vpsubq(p, q), h_vpsubq_scalar(p, q), inp, 2, 0);
+    check(38, "vpmullw", h_vpmullw(p, q), h_vpmullw_scalar(p, q), inp, 2, 0);
+    check(39, "vpmulld", h_vpmulld(p, q), h_vpmulld_scalar(p, q), inp, 2, 0);
+    check(40, "vpcmpeqb", h_vpcmpeqb(p, q), h_vpcmpeqb_scalar(p, q), inp, 2, 0);
+    check(41, "vpcmpeqw", h_vpcmpeqw(p, q), h_vpcmpeqw_scalar(p, q), inp, 2, 0);
+    check(42, "vpcmpeqd", h_vpcmpeqd(p, q), h_vpcmpeqd_scalar(p, q), inp, 2, 0);
+    check(43, "vpcmpeqq", h_vpcmpeqq(p, q), h_vpcmpeqq_scalar(p, q), inp, 2, 0);
+    check(44, "vpcmpgtb", h_vpcmpgtb(p, q), h_vpcmpgtb_scalar(p, q), inp, 2, 0);
+    check(45, "vpcmpgtw", h_vpcmpgtw(p, q), h_vpcmpgtw_scalar(p, q), inp, 2, 0);
+    check(46, "vpcmpgtd", h_vpcmpgtd(p, q), h_vpcmpgtd_scalar(p, q), inp, 2, 0);
+    check(47, "vpcmpgtq", h_vpcmpgtq(p, q), h_vpcmpgtq_scalar(p, q), inp, 2, 0);
+    check(48, "vpblendvb", h_vpblendvb(p, q, a), h_vpblendvb_scalar(p, q, a), inp, 2, 0);
+    check(49, "vpxor", h_vpxor(p, q), h_vpxor_scalar(p, q), inp, 2, 0);
+    check(50, "vpand", h_vpand(p, q), h_vpand_scalar(p, q), inp, 2, 0);
+    check(51, "vpor", h_vpor(p, q), h_vpor_scalar(p, q), inp, 2, 0);
+    check(52, "vpandn", h_vpandn(p, q), h_vpandn_scalar(p, q), inp, 2, 0);
+    X128 mf = xz(), ms = xz(); mf.d[0] = mskb(a); ms.d[0] = mskb_scalar(a);
+    check(53, "mskb", mf, ms, in, 1, 0);
   }
   /* The float checks under each FPCR setting: default, the three other rounding modes, FZ, DN, FZ + DN. */
-  u64 base = get_fpcr();
+  set_fpcr(base);
 #ifdef RT_FPCR_AH
   /* -DRT_FPCR_AH: the fix-ups rely on FPCR.AH, so only settings with AH apply. Without FEAT_AFP the bit reads as 0. */
   const u64 fpcrs[] = { 2ull, 3ull, 2ull | 1ull << 22, 2ull | 3ull << 22, 2ull | 1ull << 24, 2ull | 1ull << 25 };
-  if (!(get_fpcr_in(2ull, base) & 2ull)) { printf("SKIP: no FEAT_AFP\nPASS: 0 mismatches\n"); return 0; }
 #else
   const u64 fpcrs[] = { 0, 1ull << 22, 2ull << 22, 3ull << 22, 1ull << 24, 1ull << 25, 3ull << 24, 1ull << 1, 3ull };
 #endif
@@ -142,7 +187,7 @@ int main(int argc, char **argv) {
     u64 got = get_fpcr_in(fpcrs[f], base);
     printf("fpcr %#llx (read back %#llx): %ld mismatches\n", (unsigned long long)fpcrs[f], (unsigned long long)got, fails - before);
   }
-  for (int i = 0; i < 32; i++) if (names[i]) printf("%-10s %ld cases\n", names[i], counts[i]);
+  for (int i = 0; i < 64; i++) if (names[i]) printf("%-10s %ld cases\n", names[i], counts[i]);
   printf("%s: %ld mismatches\n", fails ? "FAIL" : "PASS", fails);
   return fails != 0;
 }

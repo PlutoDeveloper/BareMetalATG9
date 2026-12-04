@@ -241,6 +241,30 @@ static inline int fl_of(const Fl *f) {
   default: return (f->c >> 3) & 1;
   }
 }
+static inline int fl_be(const Fl *f) {
+  switch (f->k) {
+  case FK_SUB: return f->a <= f->b;
+  case FK_LOGIC: return f->r == 0;
+  default: return fl_cf(f) || fl_zf(f);
+  }
+}
+static inline int fl_a(const Fl *f) { return !fl_be(f); }
+static inline int fl_lt(const Fl *f) {
+  switch (f->k) {
+  case FK_SUB: return (s64)sx(f->a, f->sz) < (s64)sx(f->b, f->sz);
+  case FK_LOGIC: return (s64)sx(f->r, f->sz) < 0;
+  default: return fl_sf(f) != fl_of(f);
+  }
+}
+static inline int fl_ge(const Fl *f) { return !fl_lt(f); }
+static inline int fl_le(const Fl *f) {
+  switch (f->k) {
+  case FK_SUB: return (s64)sx(f->a, f->sz) <= (s64)sx(f->b, f->sz);
+  case FK_LOGIC: return (s64)sx(f->r, f->sz) <= 0;
+  default: return fl_zf(f) || fl_sf(f) != fl_of(f);
+  }
+}
+static inline int fl_gt(const Fl *f) { return !fl_le(f); }
 /* Explicit-flag state from a result and chosen CF/OF. */
 static inline void fl_set_raw(Fl *f, int sz, u64 r, int cf, int of) {
   r &= MASK(sz);

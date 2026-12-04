@@ -45,6 +45,9 @@ pub struct Ctx<'a> {
     /// BAREMETAL_LIFT_ABI_SPILL (#745, [`crate::saved_regs`]): set, a call spills only what the ABI lets the callee
     /// read, unless this says the callee at that address reads a register the ABI preserves. Unset: the full spill.
     pub saved_reads: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
+    /// True when `rva` lies inside a non-writable PE section (e.g. `.rdata`), so RIP-relative reads
+    /// cannot race with concurrent writes and need no `RT_TSO` ordering.
+    pub is_readonly: Option<&'a (dyn Fn(u32) -> bool + Sync)>,
 }
 
 #[derive(Default)]
@@ -411,16 +414,16 @@ impl L<'_> {
             ConditionCode::ae => format!("!{cf}"),
             ConditionCode::e => zf.into(),
             ConditionCode::ne => format!("!{zf}"),
-            ConditionCode::be => format!("({cf} || {zf})"),
-            ConditionCode::a => format!("(!{cf} && !{zf})"),
+            ConditionCode::be => "fl_be(&F)".into(),
+            ConditionCode::a => "fl_a(&F)".into(),
             ConditionCode::s => sf.into(),
             ConditionCode::ns => format!("!{sf}"),
             ConditionCode::p => pf.into(),
             ConditionCode::np => format!("!{pf}"),
-            ConditionCode::l => format!("({sf} != {of})"),
-            ConditionCode::ge => format!("({sf} == {of})"),
-            ConditionCode::le => format!("({zf} || {sf} != {of})"),
-            ConditionCode::g => format!("(!{zf} && {sf} == {of})"),
+            ConditionCode::l => "fl_lt(&F)".into(),
+            ConditionCode::ge => "fl_ge(&F)".into(),
+            ConditionCode::le => "fl_le(&F)".into(),
+            ConditionCode::g => "fl_gt(&F)".into(),
             ConditionCode::None => return Err("no condition".into()),
         })
     }
@@ -800,7 +803,18 @@ impl L<'_> {
     fn insn(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
         let start = self.o.len();
         self.insn_inner(i, labels)?;
-        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !self.spin.contains(&i.ip());
+        let readonly_ip_rel = i.is_ip_rel_memory_operand()
+            && i.op0_kind() != OpKind::Memory
+            && self.ctx.is_readonly.is_some_and(|ro| {
+                i.ip_rel_memory_address()
+                    .checked_sub(self.ctx.image_base)
+                    .and_then(|rva| u32::try_from(rva).ok())
+                    .is_some_and(ro)
+            });
+        let local = (i.segment_prefix() == Register::GS
+            || i.memory_base() == Register::RSP
+            || readonly_ip_rel)
+            && !self.spin.contains(&i.ip());
         if !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
             let tail = shared_accesses(&self.o[start..]);
             self.o.truncate(start);
@@ -1445,7 +1459,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at || va == entry;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None, is_readonly: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1486,7 +1500,7 @@ mod tests {
         let is_func = move |va: u64| va == at || va == plain || va == reader;
         let reads = move |va: u64| va == reader;
         let f = FuncIn { begin_va: at, end_va: at + bytes.len() as u64, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: Some(&reads) };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: Some(&reads), is_readonly: None };
         let c = lift_function(&ctx, &f).unwrap();
         // The plain callee and `call rax`: the ABI spill; the reader and the import (`call [rip+x]`): the full one.
         assert_eq!(c.matches("SPILL_CALL();").count(), 2, "{c}");
@@ -1496,7 +1510,7 @@ mod tests {
         let c = lift_function(&ctx, &f).unwrap();
         assert!(!c.contains("SPILL_CALL()"), "{c}");
         // Off: no ABI spill at all.
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None, is_readonly: None };
         let f = FuncIn { landing_pads: vec![], ..f };
         assert!(!lift_function(&ctx, &f).unwrap().contains("SPILL_CALL()"));
     }
@@ -1513,12 +1527,12 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let f = FuncIn { begin_va: at, end_va: next, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
         let with = move |va: u64| va == at || va == next;
-        let ctx = Ctx { image_base: BASE, is_func: &with, saved_reads: None };
+        let ctx = Ctx { image_base: BASE, is_func: &with, saved_reads: None, is_readonly: None };
         let c = lift_function(&ctx, &f).unwrap();
         assert!(c.contains(&format!("f_{:x}(c); return; }}", next - BASE)), "{c}");
         assert!(fall_offs(&ctx, &f).is_empty());
         let without = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &without, saved_reads: None };
+        let ctx = Ctx { image_base: BASE, is_func: &without, saved_reads: None, is_readonly: None };
         assert!(lift_function(&ctx, &f).unwrap().contains("rt_trap(\"fell off end of function\")"));
         assert_eq!(fall_offs(&ctx, &f), vec![next]);
     }
@@ -1542,7 +1556,7 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let jmp = ins[1].ip();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None, is_readonly: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1566,7 +1580,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None, is_readonly: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1634,5 +1648,43 @@ mod tests {
             a.ret()
         });
         assert!(c.contains("__asm__ volatile(\"yield\" ::: \"memory\");"), "{c}");
+    }
+
+    #[test]
+    fn readonly_ip_relative_loads_stay_plain_while_writable_stay_shared() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        // mov eax, [rip+0x1000]; mov ecx, [rip+0x3000]; ret
+        let bytes = [
+            0x8b, 0x05, 0x00, 0x10, 0x00, 0x00,
+            0x8b, 0x0d, 0x00, 0x30, 0x00, 0x00,
+            0xc3,
+        ];
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let ro_va = ins[0].ip_rel_memory_address();
+        let rw_va = ins[1].ip_rel_memory_address();
+        let ro_rva = (ro_va - BASE) as u32;
+        let is_func = move |va: u64| va == at;
+        let is_readonly = move |rva: u32| rva == ro_rva;
+        let ctx = Ctx {
+            image_base: BASE,
+            is_func: &is_func,
+            saved_reads: None,
+            is_readonly: Some(&is_readonly),
+        };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        let ro_lit = format!("H({ro_va:#x}ull)");
+        let rw_lit = format!("H({rw_va:#x}ull)");
+        assert!(c.contains(&format!("ld32({ro_lit})")) && !c.contains(&format!("sld32({ro_lit})")), "{c}");
+        assert!(c.contains(&format!("sld32({rw_lit})")), "{c}");
     }
 }

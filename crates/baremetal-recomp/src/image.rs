@@ -102,6 +102,11 @@ impl<'a> Image<'a> {
             .is_some_and(|s| s.characteristics & SCN_EXEC != 0)
     }
 
+    pub fn is_readonly(&self, rva: u32) -> bool {
+        self.section_of(rva)
+            .is_some_and(|s| s.characteristics & SCN_WRITE == 0)
+    }
+
     /// File-backed bytes at `rva`, up to `len` (clamped to the section's raw data).
     pub fn bytes(&self, rva: u32, len: usize) -> Option<&'a [u8]> {
         let off = self.info.rva_to_file_offset(rva)? as usize;

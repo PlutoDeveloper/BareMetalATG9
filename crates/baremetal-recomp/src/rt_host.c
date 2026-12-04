@@ -76,6 +76,7 @@ typedef struct {
   const RtEntry *tab; unsigned n;
   u32 *hash;    /* index + 1 into tab, 0 = empty */
   u32 shift;
+  u32 mask;
   const void *dylib; /* base of the dylib holding the lifted code, to tell a fault in it from one in the host */
 } RtImg;
 #define MAX_IMAGES 32
@@ -96,6 +97,7 @@ static unsigned image_add(u8 *base, u64 size, const RtEntry *tab, unsigned n, u8
   u32 bits = 4;
   while ((1u << bits) < n * 2u) bits++;
   m.shift = 32 - bits;
+  m.mask = (1u << bits) - 1;
   m.hash = calloc((size_t)1 << bits, sizeof(u32));
   if (!m.hash) rt_trap("out of memory building the dispatch hash");
   for (unsigned i = 0; i < n; i++) {
@@ -127,7 +129,7 @@ void rt_init(u8 *img, u64 size) {
 #endif
 
 static inline const RtEntry *lookup(const RtImg *m, u32 rva) {
-  u32 mask = (1u << (32 - m->shift)) - 1;
+  u32 mask = m->mask;
   for (u32 h = hash_of(m, rva); m->hash[h]; h = (h + 1) & mask)
     if (m->tab[m->hash[h] - 1].rva == rva) return &m->tab[m->hash[h] - 1];
   return 0;
@@ -189,6 +191,19 @@ static void import_call(Cpu *c, const RtImport *m) {
   }
   if (m->raw) {
     m->raw(c);
+  } else if (__builtin_expect(m->argc <= 4 && (m->fmask | m->smask | m->bmask | m->hmask) == 0 && !trace, 1)) {
+    typedef u64 (*FnI4)(u64, u64, u64, u64);
+    typedef double (*FnD4)(u64, u64, u64, u64);
+    typedef float (*FnF4)(u64, u64, u64, u64);
+    u64 a0 = c->r[1], a1 = c->r[2], a2 = c->r[8], a3 = c->r[9];
+    switch (m->ret) {
+    case RT_RET_F64: c->x[0].g[0] = ((FnD4)m->fn)(a0, a1, a2, a3); break;
+    case RT_RET_F32: c->x[0].f[0] = ((FnF4)m->fn)(a0, a1, a2, a3); break;
+    default: {
+      u64 r = ((FnI4)m->fn)(a0, a1, a2, a3);
+      c->r[0] = m->ret == RT_RET_I32 ? (u32)r : m->ret == RT_RET_VOID ? c->r[0] : r;
+    }
+    }
   } else {
     static const u8 reg[4] = { 1, 2, 8, 9 }; /* rcx rdx r8 r9 */
     u64 ia[16] = {0}; double da[8] = {0};
@@ -261,21 +276,36 @@ u64 rt_unresolved_caller(void) {
   return 0;
 }
 
+#define DISPATCH_CACHE_SIZE 512u
+typedef struct { u64 target; RtFn fn; } DispatchSlot;
+static __thread DispatchSlot tl_dispatch_cache[DISPATCH_CACHE_SIZE];
+
 void rt_dispatch(Cpu *c, u64 target) {
+  u32 slot = (u32)((target ^ (target >> 12)) * 0x9E3779B1u) & (DISPATCH_CACHE_SIZE - 1u);
+  DispatchSlot *dc = &tl_dispatch_cache[slot];
+  if (__builtin_expect(dc->target == target && dc->fn != 0, 1)) {
+    dc->fn(c);
+    return;
+  }
+  if (target - (u64)imp_area < sizeof imp_area) {
+    unsigned i = (unsigned)((target - (u64)imp_area) / 16);
+    if (i < __atomic_load_n(&n_imps, __ATOMIC_ACQUIRE)) { import_call(c, &imps[i]); return; }
+  }
   for (unsigned i = 0, n = images_n(); i < n; i++) {
     const RtImg *m = &images[i];
     u64 rva = target - (u64)m->base;
     if (__builtin_expect(rva < m->size, 1)) {
       const RtEntry *e = lookup(m, (u32)rva);
-      if (__builtin_expect(e != 0, 1)) { e->fn(c); return; }
+      if (__builtin_expect(e != 0, 1)) {
+        dc->target = target;
+        dc->fn = e->fn;
+        e->fn(c);
+        return;
+      }
       rt_from = (u64)__builtin_return_address(0);
       rt_unresolved(c, target);
       return;
     }
-  }
-  if (target - (u64)imp_area < sizeof imp_area) {
-    unsigned i = (unsigned)((target - (u64)imp_area) / 16);
-    if (i < __atomic_load_n(&n_imps, __ATOMIC_ACQUIRE)) { import_call(c, &imps[i]); return; }
   }
   rt_from = (u64)__builtin_return_address(0);
   rt_unresolved(c, target);
