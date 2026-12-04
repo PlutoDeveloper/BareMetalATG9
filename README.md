@@ -1,0 +1,176 @@
+<h1 align="center">BareMetalATG9</h1>
+
+<p align="center">
+Native Apple Silicon (arm64 + Metal) static recompiler and console runtime.<br>
+No Wine, no CrossOver, no Game Porting Toolkit. Lifted title code runs in our own process, and D3D12-style graphics go straight to Metal.
+</p>
+
+<p align="center">
+<img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
+<img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
+<img alt="Overall progress about 65 percent" src="https://img.shields.io/badge/progress-~65%25-orange">
+</p>
+
+> [!IMPORTANT]
+> No files from any game or title are stored here, ever. Everyone runs against their own legally obtained copy.
+
+## Where we are
+
+The runtime boots, plays opening movies, shows start/setup screens with sound and controller input, and reaches open-world workloads on Apple Silicon Macs. Outdoors looks close to right; indoors is still dark. It is not playable yet: world workloads run far below playable speed, with picture faults, some crashes, and 16 GB Macs run out of memory.
+
+Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is an estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
+
+### Progress
+
+The percentages are our own estimates, not measurements. We update them when something lands. Last update: 2 December 2026.
+
+**Best frame rate so far: about 11 fps** (about 90 ms a frame) in the opening scenes, on the native arm64 build, Series X profile, Apple M5 Pro, with the CPU switches from #681 and #824. One measured session, not yet a benchmark row in [docs/status.md](docs/status.md).
+
+| Area | Progress | | What is left |
+| --- | --- | --- | --- |
+| Boot, movies, menus, setup screens | `██████████` | 100% | Nothing known |
+| System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
+| Input (keyboard, mouse and controllers) | `████████░░` | 85% | Controller prompts remain (#611); keyboard taps can get lost at very low frame rates |
+| Audio | `████████░░` | 80% | Reverb and convolution effects are silent (#26) |
+| Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
+| Loading into the world | `███████░░░` | 70% | Minutes to the first world frame (#19); pipeline builds can starve the frame (#605) |
+| Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
+| Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
+| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run short of GPU memory (#8); memory pressure there was cut in #768 |
+| Frame rate in the world | `██░░░░░░░░` | 20% | Best so far about 11 fps on arm64 with the CPU switches in #681 and #824 (goal: 15). The title lock is no longer the only limit: GPU time is now about level with it. Most GPU time goes to conservative compute buffer barriers (#526, #329); keeping only the real overlaps cut GPU time from about 111 ms to 47 ms in test runs. MetalFX can now replace FidelityFX's upscaler (`BAREMETAL_UPSCALER=9`, #799, #806) |
+| Native arm64 (lifted title) | `██████░░░░` | 65% | The only way to run on a Mac: Rosetta support was removed (#196). Runs the prologue and the world, and was clearly faster than the old Rosetta host in our A/B runs (#681). Needs the title lifted with `tools/macos/lift-all.sh` first (`run-native.sh` does it on the first run); crashes and memory limits are still being hunted down (#196) |
+| **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
+
+### What works
+
+- The title's x86-64 code is lifted ahead of time to arm64 and runs in our own process. There is no Windows layer and no Rosetta underneath.
+- About 1,000 Windows and console system calls are reimplemented in Rust for macOS.
+- The console's Direct3D 12 command stream is executed on Metal by our own GPU host.
+- The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
+- Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
+- The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
+- The console profile (Series S or X) is picked from the Mac's memory and GPU cores (#764, #769, #772).
+- The lifted arm64 build is the only way to run on a Mac (Rosetta support was removed, #196). It runs the prologue and the world and was clearly faster than the old Rosetta host in our A/B runs (#681).
+
+### What is broken
+
+The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned in [docs/ROADMAP.md](docs/ROADMAP.md). The top of it:
+
+1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles (#533, #534, #535); character hair and missing bodies (#308); objects textured in one run and black in the next (#230).
+2. **Frame rate** in the world (#23).
+3. **Indoor light:** direct light is partly dropped because its shaders are still refused (#11); bounced light needs the ray-tracing structure builder, which crashes during loading when on (#54, #227).
+4. **Crashes, freezes and GPU time-outs** in the world (#366, #227, #9, #529, #530).
+5. **Dropped work:** some world draws have no pipeline (#13).
+6. **Slow loading:** minutes to the first world frame (#19).
+7. **16 GB Macs** run out of GPU memory in the world (#8).
+8. **Input prompts:** the on-screen controls still show controller buttons (#611).
+
+## How it is built
+
+| Layer | What we do | Code |
+| --- | --- | --- |
+| Title code (x86-64) | Lifted ahead of time to arm64, then loaded and run in our own process | `crates/baremetal-recomp`, `crates/baremetal-rt`, `crates/baremetal-loader` |
+| System calls | Reimplemented in Rust for macOS | `crates/baremetal-hle` |
+| Graphics commands (D3D12-style) | Decoded and executed on Metal | `crates/baremetal-gpu`, `crates/baremetal-metal` |
+| Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/baremetal-shader` |
+| App, window, input | The `baremetal` binary | `apps/baremetal` |
+
+The project is BareMetalATG9; in the code, the crates and binary are `baremetal*` and the switches `BAREMETAL_*`.
+
+The [native host index](docs/native-host.md) links to the frozen notes by topic. Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
+
+## Get it running
+
+You need:
+
+- an Apple Silicon Mac (M1 or newer) with macOS 15 or newer and about 20 GB free;
+- [rustup](https://rustup.rs) (not Homebrew's `rust` package);
+- Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) 3.0 or newer;
+- your own copy of the title's console files.
+
+On Macs with less than 24 GB of unified memory, the launcher and runtime use Series S. Macs with 24 GB or more can use either profile.
+Automatic selects Series X on Macs with at least 32 GB of unified memory and at least 14 Apple GPU cores (Pro, Max or Ultra class).
+Automatic selects Series S on other Macs, including base chips and Macs whose GPU core count cannot be read.
+Testers can set `BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=1` to allow an explicit Series X request below 24 GB. See [#8](https://github.com/PlutoDeveloper/BareMetalATG9/issues/8).
+
+**1. Build.**
+
+```bash
+tools/macos/native-setup.sh
+```
+
+The script checks the Xcode command line tools, rustup and the Metal Shader Converter, tells you what is missing, then builds the `baremetal` binary (native arm64).
+
+**2. Run.** Point it at the folder that holds the title's main executable.
+
+```bash
+tools/macos/run-native.sh /path/to/your/title/folder
+```
+
+A window opens. The script presses Enter for you to get past the start screen. The log is saved under `runs/`.
+
+The lifted arm64 build is the only way to run the title on a Mac. On the first run, `run-native.sh` lifts the title: `tools/macos/lift-all.sh` translates its x86-64 code to arm64 ahead of time. This takes about 40 minutes, once per build. Later runs reuse the lift. The launcher's **Build** lifts into the same folder. The lift holds code made from the title, so it stays outside the repository (under `~/Library/Application Support/BareMetalATG9 Launcher/lift/`) and is never shared.
+
+**3. Run into the lit world.** Today's best picture needs these switches. The default command should be the best picture, so removing each one is milestone M1 work (see [docs/ROADMAP.md](docs/ROADMAP.md)):
+
+```bash
+BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
+```
+
+Expect a black or slow window for the first minutes while shaders compile.
+
+**4. Read the run.**
+
+```bash
+tools/macos/run-summary.sh
+```
+
+It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
+
+### The launcher app
+
+**Easiest: download it.** Get `BareMetalATG9-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/PlutoDeveloper/BareMetalATG9/releases), unzip it and move **BareMetalATG9 Launcher.app** to Applications. The app is not notarized, so the first time right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/BareMetalATG9 Launcher.app"`). Apple Silicon and macOS 14 or newer.
+
+**Or build it** from the repository root. This needs full Xcode, not only the Command Line Tools (SwiftUI's macros ship with Xcode; with the Command Line Tools alone the build stops with `plugin for module 'SwiftUIMacros' not found`). The script uses Xcode automatically when it is installed:
+
+```bash
+apps/macos-launcher/build-app.sh
+open "apps/macos-launcher/build/BareMetalATG9 Launcher.app"
+```
+
+The launcher builds and runs the runtime from a checkout of this repository: in **Settings → Builds** point it at your clone (or let it make one).
+
+On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
+
+Select an existing build or use **Settings → Builds** to build one. **Play** uses the selected build's defaults. **Best picture** applies the workarounds from step 3 at full render scale. **Max FPS** sets 720p at full render scale. See the [launcher guide](apps/macos-launcher/README.md) for the other presets and tester reports.
+
+### Controls
+
+| Keys | Pad |
+| --- | --- |
+| Enter, Space | A |
+| Escape, Backspace | B |
+| X, Y | X, Y |
+| Arrow keys | D-pad |
+| W A S D | Left stick |
+| Tab | Menu |
+| Q, E | Shoulders |
+| Z, C | Triggers |
+
+A connected Xbox, DualShock 4 or DualSense controller works while the window is in front.
+
+Click inside the focused game window to capture the mouse. Press Escape or switch apps to release it.
+Mouse motion drives the stand-in pad's right stick. Left and right click drive the left and right triggers. Scroll up or down for the left or right shoulder.
+A physical controller takes priority when you use it. Set `BAREMETAL_MOUSE_LOOK=0` to turn off mouse look or change `BAREMETAL_MOUSE_LOOK_SENSITIVITY` to tune it.
+
+For testing the separate mouse device (#611), set `BAREMETAL_MOUSE=1`. In this mode, F12 toggles capture. Use `BAREMETAL_MOUSE=only` to disable the stand-in pad.
+
+## How we work
+
+Tasks are issues; branch from `main` and open a pull request against `main`. The rules for merging, evidence, switches, docs and agents, and the commands to run before a pull request, are in [CONTRIBUTING.md](CONTRIBUTING.md). Agents read [AGENTS.md](AGENTS.md) first. Nothing from the title goes in this repository or to any outside service; `cargo xtask policy` enforces the file rules.
+
+## Licence and credits
+
+Licensed under the [GPL-3.0-or-later](LICENSE). If you give anyone a build, you must give them the source too.
+
+`BareMetalATG9` is derived from GPL-3.0-or-later open-source Apple Silicon native console runtime work (upstream commit `c040a32f9f603753f6b271ae4948d4e250e1a066`), modified and rebranded on 2026-12-04. Credit to Lakshan Sivakumar, Demir Bülbüloğlu, Marvisak, Pragyaan Gaur, and all upstream contributors whose GPL-3.0 work made the native macOS host, GPU host, Metal backend, static arm64 recompiler, and shader translator possible.
