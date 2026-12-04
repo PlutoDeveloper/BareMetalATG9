@@ -35,6 +35,10 @@ fn compute_buffer_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<ComputeBufferA
             }
         }
     }
+    if out.len() > 1 {
+        out.sort_unstable_by_key(|a| (a.start, a.end, !a.writes));
+        out.dedup_by(|b, a| a.start == b.start && a.end == b.end);
+    }
 }
 
 /// A conflict starts a new compute wave. An explicit title barrier already

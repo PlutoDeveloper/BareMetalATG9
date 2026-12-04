@@ -6,7 +6,6 @@ use crate::msc::Msc;
 use crate::resources::GraphicsBackend;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,6 +109,10 @@ pub struct Metal {
     pub(crate) sides: std::cell::RefCell<std::collections::HashMap<usize, crate::gfx::Side>>,
     /// Compute passes moved to a second queue so far.
     pub(crate) side_moves: std::cell::Cell<u64>,
+    /// Reusable private gate buffers freed by completed command buffers (`gfx.rs`).
+    pub(crate) gate_pool: std::sync::Arc<std::sync::Mutex<Vec<(usize, crate::gfx::SendBuffer)>>>,
+    /// Gate buffers used by the command buffer currently being encoded.
+    pub(crate) cb_gate_buffers: std::cell::RefCell<Vec<(usize, crate::gfx::SendBuffer)>>,
 }
 
 /// `BAREMETAL_PRIVATE_TARGETS`: the narrowest colour render target made private, 0 for none.
@@ -265,9 +268,6 @@ impl Metal {
         self.counts.set(c);
     }
 }
-
-/// Library file names are unique per process, not per backend: Metal keeps libraries by URL.
-static LIBRARIES: AtomicU64 = AtomicU64::new(0);
 
 /// Metal command queues this process made ([`queue_made`]).
 static QUEUES: AtomicU64 = AtomicU64::new(0);
@@ -665,6 +665,8 @@ impl Metal {
             side_programs: side_programs(),
             sides: Default::default(),
             side_moves: Default::default(),
+            gate_pool: Default::default(),
+            cb_gate_buffers: Default::default(),
         })
     }
 
@@ -755,22 +757,14 @@ impl Metal {
     }
 }
 
-/// A metallib image to a library. shortcut: it goes through a file (no dispatch_data here); one
-/// name per library, because Metal keeps libraries by URL. Use `newLibraryWithData` once dispatch2
-/// is a dependency.
+/// A metallib image to a library, loaded directly from memory via `dispatch_data`.
 pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
-    {
-        let n = LIBRARIES.fetch_add(1, Ordering::Relaxed);
-        let file =
-            std::env::temp_dir().join(format!("baremetal-metal-{}-{n}.metallib", std::process::id()));
-        std::fs::write(&file, lib).map_err(|e| e.to_string())?;
-        let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
-        let l = dev.newLibraryWithURL_error(&url);
-        let _ = std::fs::remove_file(&file);
-        let library = l.map_err(|e| e.localizedDescription().to_string())?;
-        crate::memory_trace::record(crate::memory_trace::Activity::Library);
-        Ok(library)
-    }
+    let data = dispatch2::DispatchData::from_bytes(lib);
+    let library = dev
+        .newLibraryWithData_error(&data)
+        .map_err(|e| e.localizedDescription().to_string())?;
+    crate::memory_trace::record(crate::memory_trace::Activity::Library);
+    Ok(library)
 }
 
 type Job = Box<dyn FnOnce() + Send>;

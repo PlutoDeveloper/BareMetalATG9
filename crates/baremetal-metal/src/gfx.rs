@@ -30,6 +30,9 @@ use std::rc::Rc;
 
 pub(crate) type Res = Retained<ProtocolObject<dyn MTLResource>>;
 pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
+pub(crate) struct SendBuffer(pub(crate) Retained<ProtocolObject<dyn MTLBuffer>>);
+// SAFETY: `MTLBuffer` objects are thread-safe to retain/release and recycle across command-buffer completion handlers.
+unsafe impl Send for SendBuffer {}
 type HeapRef = (Res, Option<TextureObject>);
 type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 
@@ -1734,6 +1737,7 @@ impl Metal {
         e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         d: &Draw<'_, Metal>,
         bound_heaps: &mut [Option<(usize, u8)>; 2],
+        bound_static: &mut [Option<(usize, MTLRenderStages)>; 3],
     ) {
         let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
         let mesh = pipeline.mesh.as_ref();
@@ -1763,13 +1767,20 @@ impl Metal {
                 e.setFragmentBytes_length_atIndex(p, fragment.len(), ARGUMENT_BUFFER);
             }
         }
-        for (t, stage) in [
+        for (idx, (t, stage)) in [
             (vs, if mesh.is_some() { MTLRenderStages::Mesh } else { MTLRenderStages::Vertex }),
             (os, MTLRenderStages::Object),
             (ps, MTLRenderStages::Fragment),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if let Some(t) = StaticSamplers::table(t) {
-                e.useResource_usage_stages(t, MTLResourceUsage::Read, stage);
+                let key = (t as *const ProtocolObject<dyn MTLResource> as usize, stage);
+                if bound_static[idx] != Some(key) {
+                    e.useResource_usage_stages(t, MTLResourceUsage::Read, stage);
+                    bound_static[idx] = Some(key);
+                }
             }
         }
         // The stages a heap went to: vertex, mesh, or mesh and object.
@@ -3065,6 +3076,8 @@ impl GraphicsBackend for Metal {
         let side_go = side_moved
             .then(|| self.sides.borrow().get(&queue_id).map(|s| (s.go.clone(), s.raised.get())))
             .flatten();
+        let gate_pool = self.gate_pool.clone();
+        let cb_gates = std::mem::take(&mut *self.cb_gate_buffers.borrow_mut());
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
@@ -3130,6 +3143,16 @@ impl GraphicsBackend for Metal {
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
             owed.pay_refund();
+            if !cb_gates.is_empty()
+                && let Ok(mut pool) = gate_pool.lock()
+            {
+                for g in &cb_gates {
+                    if pool.len() >= 16 {
+                        break;
+                    }
+                    pool.push((g.0, SendBuffer(g.1.0.clone())));
+                }
+            }
             notify_completion();
         });
         // SAFETY: the block is retained by Metal until it has run.
@@ -5147,12 +5170,29 @@ impl Metal {
     /// by Metal (unlike the title's pools), so whatever reads it later in the command buffer
     /// waits for the write. One a pass: a buffer a record was most of a gate's encoding time.
     fn gate_buffer(&self, records: usize) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
+        let exact = records * GATE_STRIDE;
+        if !self.trace_fails {
+            let cap = exact.max(GATE_STRIDE).next_power_of_two();
+            let reused = self.gate_pool.lock().ok().and_then(|mut pool| {
+                pool.iter()
+                    .position(|(sz, _)| *sz >= exact)
+                    .map(|idx| pool.swap_remove(idx))
+            });
+            let (sz, buf) = match reused {
+                Some((sz, sb)) => (sz, sb.0),
+                None => {
+                    let buf = self
+                        .dev
+                        .newBufferWithLength_options(cap, MTLResourceOptions::StorageModePrivate)
+                        .ok_or_else(|| "no buffer for gated indirect records".to_string())?;
+                    (cap, buf)
+                }
+            };
+            self.cb_gate_buffers.borrow_mut().push((sz, SendBuffer(buf.clone())));
+            return Ok(buf);
+        }
         self.dev
-            .newBufferWithLength_options(
-                records * GATE_STRIDE,
-                // Tracing reads the records the GPU used back (`GATED`).
-                if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
-            )
+            .newBufferWithLength_options(exact, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| "no buffer for gated indirect records".into())
     }
 
@@ -5230,9 +5270,11 @@ impl Metal {
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         records: &[GateRecord<'_>],
         set_on_queue: bool,
+        pre_scope: Option<MTLBarrierScope>,
+        post_barrier: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
         let out = self.gate_buffer(records.len())?;
-        self.encode_gates_into(e, records, set_on_queue, (&out, 0), Some(MTLBarrierScope::Buffers))?;
+        self.encode_gates_into(e, records, set_on_queue, (&out, 0), pre_scope, post_barrier)?;
         Ok(out)
     }
 
@@ -5243,6 +5285,7 @@ impl Metal {
         set_on_queue: bool,
         (out, out_first): (&ProtocolObject<dyn MTLBuffer>, usize),
         pre_scope: Option<MTLBarrierScope>,
+        post_barrier: bool,
     ) -> Result<(), String> {
         let _gate = Timer::new(Metric::EncGate);
         frame_time::count(Metric::Gates, records.len() as u64);
@@ -5250,13 +5293,18 @@ impl Metal {
             return Err(format!("a gated record of {} words: more than its place in the gates' buffer", r.words));
         }
         let mut table: Vec<u8> = Vec::with_capacity(records.len() * GATE_STRIDE);
+        let mut seen_bufs: Vec<usize> = Vec::new();
         for r in records {
             let counted = u32::from(r.count.is_some());
             // Without a count, the count's address is the record's (not read).
             let (count, at, index) = r.count.unwrap_or((r.record.0, r.record.1, 0));
             for b in [count, r.record.0] {
                 if self.names(b, set_on_queue) {
-                    e.useResource_usage(ProtocolObject::from_ref(&*b.buf), MTLResourceUsage::Read);
+                    let key = Retained::as_ptr(&b.buf) as *const u8 as usize;
+                    if !seen_bufs.contains(&key) {
+                        seen_bufs.push(key);
+                        e.useResource_usage(ProtocolObject::from_ref(&*b.buf), MTLResourceUsage::Read);
+                    }
                 }
             }
             table.extend(self.gpu_address(count, at).to_le_bytes());
@@ -5308,7 +5356,9 @@ impl Metal {
         e.dispatchThreadgroups_threadsPerThreadgroup(size([records.len().div_ceil(width), 1, 1]), size([width, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        if post_barrier {
+            e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
         Ok(())
     }
 
@@ -5389,6 +5439,7 @@ impl Metal {
         let mut bound_heaps: [Option<usize>; 2] = [None, None];
         let mut bound_static: Option<usize> = None;
         let mut last_heaps = None;
+        let mut seen_resources: Vec<(usize, MTLResourceUsage)> = Vec::new();
         for (idx, &(d, barrier_before)) in active.iter().enumerate() {
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
             let gated = if batch_gates {
@@ -5409,7 +5460,7 @@ impl Metal {
                             }
                         }
                         if !batch_records.is_empty() {
-                            self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None)?;
+                            self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None, true)?;
                             bound_pso = None;
                         }
                     }
@@ -5456,10 +5507,14 @@ impl Metal {
             }
             self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static);
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
-                e.useResource_usage(
-                    ProtocolObject::from_ref(&*b.buf),
-                    MTLResourceUsage::Read | MTLResourceUsage::Write,
-                );
+                let key = (Retained::as_ptr(&b.buf) as *const u8 as usize, MTLResourceUsage::Read | MTLResourceUsage::Write);
+                if !seen_resources.contains(&key) {
+                    seen_resources.push(key);
+                    e.useResource_usage(
+                        ProtocolObject::from_ref(&*b.buf),
+                        MTLResourceUsage::Read | MTLResourceUsage::Write,
+                    );
+                }
             }
             match &gated {
                 // SAFETY: the gate wrote three words there.
@@ -5717,7 +5772,7 @@ impl Metal {
             if let Some(o) = order {
                 o.wait_compute(&c);
             }
-            let g = self.encode_gates(&c, &records, set_on_queue)?;
+            let g = self.encode_gates(&c, &records, set_on_queue, None, false)?;
             if self.trace_fails {
                 let at = g.contents().as_ptr() as usize;
                 let mut args = self.trace_args.borrow_mut();
@@ -5846,6 +5901,26 @@ impl Metal {
         );
         // What this encoder was last given: Metal keeps it across draws and pipeline changes.
         let mut sent = SentRender::default();
+        let mut seen_resources: Vec<(usize, MTLResourceUsage, MTLRenderStages)> = Vec::new();
+        let mut use_buf = |e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+                           b: &Buffer,
+                           usage: MTLResourceUsage,
+                           stages: MTLRenderStages| {
+            if !self.names(b, set_on_queue) {
+                return;
+            }
+            let ptr = Retained::as_ptr(&b.buf) as *const u8 as usize;
+            if let Some(entry) = seen_resources.iter_mut().find(|(p, ..)| *p == ptr) {
+                if entry.1.contains(usage) && entry.2.contains(stages) {
+                    return;
+                }
+                entry.1 |= usage;
+                entry.2 |= stages;
+            } else {
+                seen_resources.push((ptr, usage, stages));
+            }
+            e.useResource_usage_stages(ProtocolObject::from_ref(&*b.buf), usage, stages);
+        };
         for (k, d) in rp.draws.iter().enumerate() {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
@@ -5982,23 +6057,17 @@ impl Metal {
             if set_if_changed(&mut sent.scissor, scissor) {
                 e.setScissorRect(scissor);
             }
-            self.bind_root_render(&e, d, &mut sent.bound_heaps);
+            self.bind_root_render(&e, d, &mut sent.bound_heaps, &mut sent.bound_static);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
-            for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
-                e.useResource_usage_stages(
-                    ProtocolObject::from_ref(&*b.buf),
-                    MTLResourceUsage::Read | MTLResourceUsage::Write,
-                    producer | MTLRenderStages::Fragment,
-                );
+            for b in &d.resources {
+                use_buf(&e, b, MTLResourceUsage::Read | MTLResourceUsage::Write, producer | MTLRenderStages::Fragment);
             }
             if let (DrawCall::Mesh { groups }, Some(m)) = (d.call, &d.pipeline.mesh) {
                 // Native DX mesh/AS grids are supplied by these Metal commands. Runtime slots
                 // 4/5 hold vertex draw / geometry-tessellation emulation parameters, not this
                 // 12-byte dispatch grid. Root arguments for mesh/object/fragment stay at slot 2.
                 let indirect = d.indirect.map(|(ab, title)| {
-                    if self.names(ab, set_on_queue) {
-                        e.useResource_usage_stages(ProtocolObject::from_ref(&*ab.buf), MTLResourceUsage::Read, producer);
-                    }
+                    use_buf(&e, ab, MTLResourceUsage::Read, producer);
                     match (&gated, gates[k]) {
                         (Some(g), Some(at)) => (&**g, at),
                         _ => (&*ab.buf, title as usize - ab.base as usize),
@@ -6029,13 +6098,7 @@ impl Metal {
                 unsafe {
                     e.setVertexBuffer_offset_atIndex(Some(&b.buf), off, VERTEX_BUFFERS + slot)
                 };
-                if self.names(b, set_on_queue) {
-                    e.useResource_usage_stages(
-                        ProtocolObject::from_ref(&*b.buf),
-                        MTLResourceUsage::Read,
-                        MTLRenderStages::Vertex,
-                    );
-                }
+                use_buf(&e, b, MTLResourceUsage::Read, MTLRenderStages::Vertex);
             }
             let prim = match d.topology {
                 Topology::Triangles | Topology::Rectangles => MTLPrimitiveType::Triangle,
@@ -6051,13 +6114,7 @@ impl Metal {
                 // What the converter runtime's indirect `IRRuntimeDraw(Indexed)Primitives` do: the
                 // argument record itself is the shader's draw arguments (D3D12's records are
                 // `IRRuntimeDraw(Indexed)Argument`s and Metal's indirect ones, word for word).
-                if self.names(ab, set_on_queue) {
-                    e.useResource_usage_stages(
-                        ProtocolObject::from_ref(&*ab.buf),
-                        MTLResourceUsage::Read,
-                        first,
-                    );
-                }
+                use_buf(&e, ab, MTLResourceUsage::Read, first);
                 // A counted record is read from its gate's buffer.
                 let (args, at) = match (&gated, gates[k]) {
                     (Some(g), Some(at)) => (&**g, at),
@@ -6074,13 +6131,7 @@ impl Metal {
                     }
                     (DrawCall::Indexed { wide, .. }, Some((b, title))) => {
                         set_index_type(&e, if wide { 2 } else { 1 });
-                        if self.names(b, set_on_queue) {
-                            e.useResource_usage_stages(
-                                ProtocolObject::from_ref(&*b.buf),
-                                MTLResourceUsage::Read,
-                                MTLRenderStages::Vertex,
-                            );
-                        }
+                        use_buf(&e, b, MTLResourceUsage::Read, MTLRenderStages::Vertex);
                         // SAFETY: both buffers are live; the record's start index counts from `title`.
                         unsafe {
                             e.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
@@ -6398,6 +6449,8 @@ struct SentRender {
     scissor: Option<MTLScissorRect>,
     /// Per heap slot: the buffer and the stages it went to (`bind_root_render`).
     bound_heaps: [Option<(usize, u8)>; 2],
+    /// Per stage: static sampler table pointer and stage already marked resident on this encoder.
+    bound_static: [Option<(usize, MTLRenderStages)>; 3],
 }
 
 fn set_draw_bytes(e: &ProtocolObject<dyn MTLRenderCommandEncoder>, dp: &[u32; 5], index_type: u16) {
