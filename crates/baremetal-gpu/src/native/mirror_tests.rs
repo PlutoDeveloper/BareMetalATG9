@@ -2049,13 +2049,13 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     (view[1], view[6], view[8], view[10], view[11]) = (1, 64, 1, 0x3450_0000, 0x12);
     crate::descriptor::create_placed_srv(std::ptr::null(), &buffer, &view, start + 32);
     let mut p = Prep {
-        root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
+        root: std::cell::Cell::new(RootArgs::default()), ps_root: std::cell::Cell::new(None), bufs: vec![], vertex: vec![],
         index: None, blit: vec![], indirect: None, count: None, heap: None,
         heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
     };
     h.view_address_args(Some(&heap), &mut p).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
-    assert_eq!(p.root.0, (table.ptr() as u64).to_le_bytes());
+    assert_eq!(p.root.take().0, (table.ptr() as u64).to_le_bytes());
     assert!(Rc::ptr_eq(&p.bufs[0], &table.buf), "the submission retains the address table");
     // SAFETY: the table owns two 32-byte entries and no backend work reads or writes it.
     let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 16).to_vec() };
@@ -2088,7 +2088,7 @@ fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
     (srv[1], srv[4], srv[5]) = (11, 0x8e48_0100, 0x1234_000a);
     crate::descriptor::create_srv(std::ptr::null(), std::ptr::null_mut(), &srv, start);
     let mut p = Prep {
-        root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
+        root: std::cell::Cell::new(RootArgs::default()), ps_root: std::cell::Cell::new(None), bufs: vec![], vertex: vec![],
         index: None, blit: vec![], indirect: None, count: None, heap: None,
         heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
     };
@@ -2145,7 +2145,7 @@ fn view_addresses_never_dereference_native_resource_keys() {
                 crate::descriptor::record(start, view.clone());
                 let prepared = h.prep(&list.cmds[0], &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
                 let table = heap.addresses.borrow().as_ref().unwrap().clone();
-                assert_eq!(prepared.root.0, (table.ptr() as u64).to_le_bytes());
+                assert_eq!(prepared.root.take().0, (table.ptr() as u64).to_le_bytes());
                 // SAFETY: the CPU backend owns eight initialized dwords; no GPU work is run.
                 let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 8).to_vec() };
                 assert_eq!(words(), [0; 8], "an opaque key has no Resource description");
@@ -4223,7 +4223,7 @@ fn a_recorded_root_view_resolves_again_after_its_range_loses_an_idle_span() {
     let prepare = || h.prep(&list.cmds[0], &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
     let prepared = prepare();
     let span = Rc::downgrade(&h.spans.borrow()[&(START, STRIDE)].buf);
-    assert_eq!(prepared.root.0, (first.base as u64).to_le_bytes());
+    assert_eq!(prepared.root.take().0, (first.base as u64).to_le_bytes());
     assert!(!Rc::ptr_eq(&prepared.bufs[0], &span.upgrade().unwrap()));
 
     h.backend.work.set(Some((1, 0)));
@@ -4237,7 +4237,7 @@ fn a_recorded_root_view_resolves_again_after_its_range_loses_an_idle_span() {
 
     h.memory.mapped(START, PAGE, &second, 0);
     let prepared_again = prepare();
-    assert_eq!(prepared_again.root.0, (second.base as u64).to_le_bytes());
+    assert_eq!(prepared_again.root.take().0, (second.base as u64).to_le_bytes());
     assert!(!Rc::ptr_eq(&prepared.bufs[0], &prepared_again.bufs[0]));
 }
 

@@ -247,6 +247,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut blocked = Vec::new();
             let mut ordered = Vec::new();
             let mut writes = Vec::new();
+            self.forget_released();
             let mut quick = self.quick.take();
             for span in union(&mut spans) {
                 let first = ordered.len();

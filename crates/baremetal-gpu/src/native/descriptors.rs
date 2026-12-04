@@ -772,6 +772,87 @@ pub(super) fn typed_buffer<T>(
     Some((fmt, writable, true))
 }
 
+/// Fused buffer-view classification for `NativeHost::classify`: performs a single `resources.get`
+/// lookup and a single `buffer_view` decode, checks whether it is a plain (non-typed) buffer with
+/// `addr != 0`, and computes `(address_words, stride_word)` only when `need_words` is true.
+/// Returns `Ok(Some((addr, size, key, constant, words)))` for a plain buffer, `Ok(None)` when the
+/// view needs general decoding (e.g. texture/typed/zero-addr), or `Err(())` when undecodable.
+#[allow(clippy::type_complexity)]
+pub(super) fn classify_buffer<T>(
+    view: &View,
+    resources: &HashMap<usize, Res<T>>,
+    need_words: bool,
+) -> Result<Option<(u64, u32, Option<usize>, bool, Option<([u32; 8], u32)>)>, ()> {
+    let buffer_res = |r: &usize| match resources.get(r) {
+        Some(Res::Buffer(addr, size)) => Some((*addr, *size)),
+        _ => None,
+    };
+    let (addr, size, key, constant) = match view {
+        View::Constant(addr, size) => (*addr, *size, None, true),
+        View::Shader(0, Some(d)) | View::Unordered(0, _, Some(d)) if d[1] == BUFFER => {
+            (0, 0, None, false)
+        }
+        View::Shader(r, Some(d)) if d[1] == BUFFER => {
+            let Some((base, _)) = buffer_res(r) else { return Err(()); };
+            if d[8] & FLAG_RAW == 0 {
+                return Ok(None);
+            }
+            let first = u64::from(d[4]) | u64::from(d[5]) << 32;
+            let (addr, size) = buffer_view(base, d[0], d[7], d[8], first, d[6]).ok_or(())?;
+            (addr, size, Some(*r), false)
+        }
+        View::Unordered(r, _, Some(d)) if d[1] == BUFFER => {
+            let Some((base, _)) = buffer_res(r) else { return Err(()); };
+            if d[8] & FLAG_RAW == 0 {
+                return Ok(None);
+            }
+            let first = u64::from(d[2]) | u64::from(d[3]) << 32;
+            let (addr, size) = buffer_view(base, d[0], d[5], d[8], first, d[4]).ok_or(())?;
+            (addr, size, Some(*r), false)
+        }
+        View::Placed(unordered, res, d) if res[0] == BUFFER => {
+            if d[8] & FLAG_RAW == 0 {
+                return Ok(None);
+            }
+            let base = u64::from(d[10]) | u64::from(d[11]) << 32;
+            let w: &[u32] = &d[..10];
+            let (addr, size) = if *unordered {
+                let first = u64::from(w[2]) | u64::from(w[3]) << 32;
+                buffer_view(base, w[0], w[5], w[8], first, w[4]).ok_or(())?
+            } else {
+                let first = u64::from(w[4]) | u64::from(w[5]) << 32;
+                buffer_view(base, w[0], w[7], w[8], first, w[6]).ok_or(())?
+            };
+            (addr, size, None, false)
+        }
+        View::Shader(r, None) | View::Unordered(r, _, None) => {
+            let Some(res) = resources.get(r) else { return Err(()); };
+            match *res {
+                Res::Buffer(addr, size) => (
+                    addr,
+                    size.min(u64::from(u32::MAX)) as u32,
+                    matches!(view, View::Shader(..)).then_some(*r).or(Some(*r)),
+                    false,
+                ),
+                Res::Texture(_) => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    if addr == 0 {
+        return Ok(None);
+    }
+    let words = if need_words {
+        Some((
+            buffer_words(view, resources).map_or([0; 8], |w| [w[0], w[1], w[2], w[3], 0, 0, 0, 0]),
+            stride_word(view, resources),
+        ))
+    } else {
+        None
+    };
+    Ok(Some((addr, size, key, constant, words)))
+}
+
 #[cfg(test)]
 mod tests {
     /// The view-stride table's dwords: a structured view's stride, 4 for raw and constant

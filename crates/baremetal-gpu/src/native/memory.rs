@@ -143,15 +143,20 @@ impl Inner {
 /// The title page to pool table. Thread safe: the observer is called from title threads.
 #[derive(Default)]
 pub struct PoolTable {
-    inner: Mutex<Inner>,
+    inner: std::sync::RwLock<Inner>,
+    signatures: Mutex<(u64, baremetal_core::fast_hash::HashMap<(usize, usize), Option<u64>>)>,
     published_generation: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "macos")]
     mapping_hull: [std::sync::atomic::AtomicUsize; 2],
 }
 
 impl PoolTable {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 
     #[cfg(target_os = "macos")]
@@ -179,7 +184,7 @@ impl PoolTable {
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
         );
-        let g = self.lock();
+        let g = self.read();
         let (&at, m) = g.maps.range(..=addr).next_back()?;
         if addr >= at + m.len {
             return None;
@@ -205,7 +210,7 @@ impl PoolTable {
     /// pool id, the address of those bytes in the pool's own mapping)`. Mappings of pools the
     /// table does not know are left out, as are empty ones.
     pub fn covering(&self, start: usize, end: usize) -> Vec<(usize, usize, usize, usize)> {
-        let g = self.lock();
+        let g = self.read();
         let first = g
             .maps
             .range(..start)
@@ -240,7 +245,7 @@ impl PoolTable {
         }
         #[cfg(test)]
         POOL_RANGES_ASKED.with(|n| n.set(n.get() + 1));
-        let g = self.lock();
+        let g = self.read();
         let start_map = g
             .maps
             .range(..addr)
@@ -285,7 +290,7 @@ impl PoolTable {
         if len == 0 {
             return false;
         }
-        let g = self.lock();
+        let g = self.read();
         if g.maps
             .range(..addr)
             .next_back()
@@ -307,7 +312,7 @@ impl PoolTable {
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
         );
-        let g = self.lock();
+        let g = self.read();
         let (&at, m) = g.maps.range(..=addr).next_back()?;
         if addr >= at + m.len {
             return None;
@@ -347,13 +352,16 @@ impl PoolTable {
         use std::hash::{Hash, Hasher};
         let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
         let end = addr.checked_add(len)?;
-        let mut g = self.lock();
+        let g = self.read();
         let generation = g.generation;
-        if g.signatures.0 != generation {
-            g.signatures = (generation, Default::default());
-        }
-        if let Some(&known) = g.signatures.1.get(&(addr, len)) {
-            return known;
+        {
+            let mut sigs = self.signatures.lock().unwrap_or_else(|e| e.into_inner());
+            if sigs.0 != generation {
+                *sigs = (generation, Default::default());
+            }
+            if let Some(&known) = sigs.1.get(&(addr, len)) {
+                return known;
+            }
         }
         let walk = |g: &Inner| -> Option<u64> {
             let (&at, m) = g.maps.range(..=addr).next_back()?;
@@ -371,8 +379,9 @@ impl PoolTable {
             Some(h.finish())
         };
         let signature = walk(&g);
-        if g.signatures.1.len() < 1 << 16 {
-            g.signatures.1.insert((addr, len), signature);
+        let mut sigs = self.signatures.lock().unwrap_or_else(|e| e.into_inner());
+        if sigs.0 == generation && sigs.1.len() < 1 << 16 {
+            sigs.1.insert((addr, len), signature);
         }
         signature
     }
@@ -386,7 +395,7 @@ impl PoolTable {
     /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
     /// `None` when the log no longer reaches back that far.
     pub fn changed_since(&self, since: u64) -> Option<Vec<(usize, usize)>> {
-        let g = self.lock();
+        let g = self.read();
         if since < g.changes_floor {
             return None;
         }
@@ -410,7 +419,7 @@ impl PoolTable {
     /// The mapping containing title address `addr`, if any, without copying the table.
     pub(super) fn mapping_at(&self, addr: u64) -> Option<super::addr::Mapping> {
         let addr_usize = usize::try_from(addr).ok()?;
-        let g = self.lock();
+        let g = self.read();
         let (&at, m) = g.maps.range(..=addr_usize).next_back()?;
         if addr_usize - at >= m.len {
             return None;
@@ -428,7 +437,7 @@ impl PoolTable {
 
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
     pub fn mappings(&self) -> (u64, Vec<(usize, usize, PoolInfo, usize)>) {
-        let g = self.lock();
+        let g = self.read();
         let maps = g
             .maps
             .iter()
@@ -439,12 +448,12 @@ impl PoolTable {
 
     /// Whether a pool was released that [`Self::take_released`] has not handed out yet.
     pub fn released_pending(&self) -> bool {
-        !self.lock().released.is_empty()
+        !self.read().released.is_empty()
     }
 
     /// Pools released since the last call; the host drops their buffers.
     pub fn take_released(&self) -> Vec<usize> {
-        std::mem::take(&mut self.lock().released)
+        std::mem::take(&mut self.write().released)
     }
 
     /// Reads `[addr, addr + out.len())` across the title-address spans mapped in this table,
@@ -467,7 +476,7 @@ impl PoolTable {
         let mut inline_len = 0usize;
         let mut extra: Vec<(usize, usize)> = Vec::new();
         {
-            let g = self.lock();
+            let g = self.read();
             let before = g
                 .maps
                 .range(..addr)
@@ -561,7 +570,7 @@ impl PoolTable {
         if len == 0 {
             return 0;
         }
-        let g = self.lock();
+        let g = self.read();
         let before = g
             .maps
             .range(..addr)
@@ -613,14 +622,14 @@ thread_local! {
 
 impl PoolObserver for PoolTable {
     fn pool_created(&self, pool: &PoolInfo) {
-        let mut g = self.lock();
+        let mut g = self.write();
         g.generation += 1;
         g.pools.insert(pool.id, pool.clone());
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
     fn pool_released(&self, pool: &PoolInfo) {
-        let mut g = self.lock();
+        let mut g = self.write();
         g.generation += 1;
         g.pools.remove(&pool.id);
         let gone: Vec<(usize, usize)> = g.maps.iter().filter(|(_, m)| m.pool == pool.id).map(|(&at, m)| (at, at + m.len)).collect();
@@ -640,7 +649,7 @@ impl PoolObserver for PoolTable {
             self.mapping_hull[0].fetch_max(!at, Relaxed);
             self.mapping_hull[1].fetch_max(at.saturating_add(len), Relaxed);
         }
-        let mut g = self.lock();
+        let mut g = self.write();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         g.cut(at, len);
         g.note_change(at, at + len);
@@ -658,7 +667,7 @@ impl PoolObserver for PoolTable {
     }
 
     fn unmapped(&self, at: usize, len: usize) {
-        let mut g = self.lock();
+        let mut g = self.write();
         g.cut(at, len);
         g.note_change(at, at + len);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
